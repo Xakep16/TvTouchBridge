@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">TV Touch Bridge</string>
+    <string name="a11y_service_label">TV Touch Bridge — Сенсорный ввод</string>
+    <string name="a11y_service_description">Позволяет телефону отправлять нажатия, свайпы, мультитач и отображать курсор в приложениях на телевизоре.</string>
+    <string name="notification_channel_name">Сервер TV Touch Bridge</string>
+    <string name="notification_title">TV Touch Bridge запущен</string>
+    <string name="notification_text_idle">Ожидание подключения телефона…</string>
+</resources>
