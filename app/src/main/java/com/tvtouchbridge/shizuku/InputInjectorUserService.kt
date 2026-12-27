@@ -128,13 +128,39 @@ class InputInjectorUserService : IInputInjector.Stub() {
     }
 
     override fun injectSwipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Int): Boolean {
+        val dur = durationMs.coerceIn(40, 1500)
+        if (ensureInputManager()) {
+            try {
+                val steps = (dur / 16).coerceIn(4, 24)
+                val stepDelay = (dur / steps).toLong().coerceAtLeast(8L)
+                val downTime = SystemClock.uptimeMillis()
+                injectMotion(
+                    MotionEvent.ACTION_DOWN, 1, intArrayOf(0),
+                    floatArrayOf(x1), floatArrayOf(y1), downTime, downTime
+                )
+                for (i in 1..steps) {
+                    val t = i.toFloat() / steps.toFloat()
+                    val cx = x1 + (x2 - x1) * t
+                    val cy = y1 + (y2 - y1) * t
+                    Thread.sleep(stepDelay)
+                    val et = SystemClock.uptimeMillis()
+                    val action = if (i == steps) MotionEvent.ACTION_UP else MotionEvent.ACTION_MOVE
+                    injectMotion(
+                        action, 1, intArrayOf(0),
+                        floatArrayOf(cx), floatArrayOf(cy), downTime, et
+                    )
+                }
+                return true
+            } catch (_: Throwable) {
+            }
+        }
         return runShell(
             "input", "swipe",
             x1.toInt().toString(),
             y1.toInt().toString(),
             x2.toInt().toString(),
             y2.toInt().toString(),
-            durationMs.coerceAtLeast(16).toString()
+            dur.toString()
         )
     }
 
@@ -159,6 +185,12 @@ class InputInjectorUserService : IInputInjector.Stub() {
         return runShell("input", "text", escaped)
     }
 
+    override fun grantProjectMediaPermission(packageName: String): Boolean {
+        if (!PACKAGE_NAME_REGEX.matches(packageName)) return false
+        return runShell("cmd", "appops", "set", packageName, "PROJECT_MEDIA", "allow") ||
+            runShell("appops", "set", packageName, "PROJECT_MEDIA", "allow")
+    }
+
     private fun runShell(vararg cmd: String): Boolean = try {
         val process = ProcessBuilder(*cmd).redirectErrorStream(true).start()
         process.waitFor() == 0
@@ -168,5 +200,6 @@ class InputInjectorUserService : IInputInjector.Stub() {
 
     companion object {
         private const val INJECT_MODE_ASYNC = 0
+        private val PACKAGE_NAME_REGEX = Regex("^[a-zA-Z0-9_.]+$")
     }
 }

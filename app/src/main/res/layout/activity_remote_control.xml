@@ -5,11 +5,18 @@
     android:background="#000000"
     android:keepScreenOn="true">
 
-    <!-- Видеопоток экрана ТВ -->
-    <SurfaceView
-        android:id="@+id/surfaceView"
+    <!-- Видеопоток экрана ТВ с сохранением пропорций -->
+    <FrameLayout
+        android:id="@+id/videoContainer"
         android:layout_width="match_parent"
-        android:layout_height="match_parent" />
+        android:layout_height="match_parent">
+
+        <SurfaceView
+            android:id="@+id/surfaceView"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:layout_gravity="center" />
+    </FrameLayout>
 
     <!-- Прозрачный слой для прямого мультитач-ввода поверх видео -->
     <View
@@ -44,7 +51,7 @@
             android:layout_height="wrap_content"
             android:layout_gravity="center"
             android:gravity="center"
-            android:text="ТАЧПАД\n1 палец — курсор · тап — клик\nудержание — долгий клик · 2 пальца — прокрутка"
+            android:text="ТАЧПАД\n1 палец — курсор · тап — клик · удержание — долгий клик\n2 пальца — прокрутка (вверх/вниз и влево/вправо)"
             android:textColor="@color/text_secondary"
             android:textSize="15sp" />
     </FrameLayout>
@@ -78,9 +85,24 @@
             android:layout_height="34dp"
             android:minWidth="0dp"
             android:paddingHorizontal="8dp"
-            android:text="Панель"
+            android:text="Скрыть"
             android:textSize="12sp" />
     </LinearLayout>
+
+    <!-- Боковая плавающая кнопка возврата нижней панели -->
+    <com.google.android.material.button.MaterialButton
+        android:id="@+id/btnShowToolbar"
+        style="@style/Widget.Material3.Button.TonalButton"
+        android:layout_width="wrap_content"
+        android:layout_height="36dp"
+        android:layout_gravity="center_vertical|end"
+        android:layout_marginEnd="6dp"
+        android:alpha="0.82"
+        android:minWidth="0dp"
+        android:paddingHorizontal="10dp"
+        android:text="◀ Панель"
+        android:textSize="12sp"
+        android:visibility="gone" />
 
     <!-- Нижняя панель быстрых действий -->
     <HorizontalScrollView
@@ -162,12 +184,30 @@
                 android:textSize="12sp" />
 
             <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnToggleAudio"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="wrap_content"
+                android:layout_height="40dp"
+                android:layout_marginStart="6dp"
+                android:text="🔇 Звук"
+                android:textSize="12sp" />
+
+            <com.google.android.material.button.MaterialButton
                 android:id="@+id/btnBackend"
                 style="@style/Widget.Material3.Button.OutlinedButton"
                 android:layout_width="wrap_content"
                 android:layout_height="40dp"
                 android:layout_marginStart="6dp"
                 android:text="Бэкенд"
+                android:textSize="12sp" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnHideToolbar"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="wrap_content"
+                android:layout_height="40dp"
+                android:layout_marginStart="6dp"
+                android:text="Скрыть ▾"
                 android:textSize="12sp" />
 
             <com.google.android.material.button.MaterialButton

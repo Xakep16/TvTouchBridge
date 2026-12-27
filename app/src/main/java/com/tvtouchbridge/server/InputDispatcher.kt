@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.AudioManager
 import android.view.KeyEvent
 import com.tvtouchbridge.protocol.Protocol
+import kotlin.math.abs
 
 class InputDispatcher(
     context: Context,
@@ -13,6 +14,11 @@ class InputDispatcher(
 
     @Volatile
     var preferredMode: Protocol.InjectionMode = Protocol.InjectionMode.AUTO
+
+    @Volatile
+    private var cursorX = -1f
+    @Volatile
+    private var cursorY = -1f
 
     fun getActiveBackendName(): String {
         val shizukuReady = shizukuController.isReady()
@@ -41,10 +47,10 @@ class InputDispatcher(
         screenWidth: Int,
         screenHeight: Int
     ) {
+        // Не смешиваем Shizuku и AccessibilityService на одном жесте — это вызывало фантомные нажатия и лаги
         if (shouldUseShizuku()) {
-            if (shizukuController.handleTouch(action, actionIndex, pointers, screenWidth, screenHeight)) {
-                return
-            }
+            shizukuController.handleTouch(action, actionIndex, pointers, screenWidth, screenHeight)
+            return
         }
         if (preferredMode != Protocol.InjectionMode.SHIZUKU) {
             TouchAccessibilityService.instance?.handleTouch(action, pointers, screenWidth, screenHeight)
@@ -56,26 +62,80 @@ class InputDispatcher(
         dy: Float,
         click: Boolean,
         longClick: Boolean,
-        scrollY: Float,
-        visible: Boolean
+        scrollX: Float = 0f,
+        scrollY: Float = 0f,
+        visible: Boolean,
+        screenWidth: Int,
+        screenHeight: Int
     ) {
+        val wf = screenWidth.coerceAtLeast(100).toFloat()
+        val hf = screenHeight.coerceAtLeast(100).toFloat()
+        if (cursorX < 0f || cursorY < 0f) {
+            cursorX = wf / 2f
+            cursorY = hf / 2f
+        }
+        cursorX = (cursorX + dx).coerceIn(0f, wf - 1f)
+        cursorY = (cursorY + dy).coerceIn(0f, hf - 1f)
+
+        val useShizuku = shouldUseShizuku()
         val a11y = TouchAccessibilityService.instance
-        val pos = if (a11y != null) {
-            a11y.moveCursor(dx, dy, visible)
-        } else {
-            return
+
+        // Обновляем визуальный курсор только если AccessibilityService реально подключён
+        if (a11y != null) {
+            a11y.setCursorPosition(cursorX, cursorY, visible)
         }
 
+        val px = cursorX
+        val py = cursorY
+
         if (click) {
-            if (shouldUseShizuku() && shizukuController.tap(pos.x, pos.y)) return
-            a11y.performTap(pos.x, pos.y, 40L)
+            if (useShizuku) {
+                shizukuController.tap(px, py)
+            } else {
+                a11y?.performTap(px, py, 40L)
+            }
         } else if (longClick) {
-            a11y.performTap(pos.x, pos.y, 550L)
-        } else if (kotlin.math.abs(scrollY) > 1f) {
-            val startY = pos.y
-            val endY = (pos.y - scrollY).coerceAtLeast(10f)
-            if (shouldUseShizuku() && shizukuController.swipe(pos.x, startY, pos.x, endY, 160)) return
-            a11y.performSwipe(pos.x, startY, pos.x, endY, 160L)
+            if (useShizuku) {
+                shizukuController.longPress(px, py, 700L)
+            } else {
+                a11y?.performTap(px, py, 700L)
+            }
+        } else if (abs(scrollX) > 0.001f || abs(scrollY) > 0.001f) {
+            val rawDeltaX = if (abs(scrollX) <= 2f) scrollX * wf * 1.8f else scrollX
+            val rawDeltaY = if (abs(scrollY) <= 2f) scrollY * hf * 1.8f else scrollY
+            val maxMoveX = wf * 0.6f
+            val maxMoveY = hf * 0.6f
+            val moveX = rawDeltaX.coerceIn(-maxMoveX, maxMoveX)
+            val moveY = rawDeltaY.coerceIn(-maxMoveY, maxMoveY)
+
+            val minX = wf * 0.12f
+            val maxX = wf * 0.88f
+            val minY = hf * 0.12f
+            val maxY = hf * 0.88f
+            var startX = px.coerceIn(minX, maxX)
+            var startY = py.coerceIn(minY, maxY)
+            var endX = startX - moveX
+            var endY = startY - moveY
+            if (endX < minX) {
+                startX = (startX + (minX - endX)).coerceAtMost(maxX)
+                endX = minX
+            } else if (endX > maxX) {
+                startX = (startX - (endX - maxX)).coerceAtLeast(minX)
+                endX = maxX
+            }
+            if (endY < minY) {
+                startY = (startY + (minY - endY)).coerceAtMost(maxY)
+                endY = minY
+            } else if (endY > maxY) {
+                startY = (startY - (endY - maxY)).coerceAtLeast(minY)
+                endY = maxY
+            }
+
+            if (useShizuku) {
+                shizukuController.swipe(startX, startY, endX, endY, 200)
+            } else {
+                a11y?.performSwipe(startX, startY, endX, endY, 200L)
+            }
         }
     }
 
@@ -116,7 +176,8 @@ class InputDispatcher(
             else -> null
         }
 
-        if (shouldUseShizuku() && keyCode != null && shizukuController.sendKey(keyCode)) {
+        if (shouldUseShizuku() && keyCode != null) {
+            shizukuController.sendKey(keyCode)
             return
         }
         val a11y = TouchAccessibilityService.instance
@@ -128,7 +189,10 @@ class InputDispatcher(
 
     fun dispatchText(text: String) {
         if (text.isEmpty()) return
-        if (shouldUseShizuku() && shizukuController.sendText(text)) return
+        if (shouldUseShizuku()) {
+            shizukuController.sendText(text)
+            return
+        }
         TouchAccessibilityService.instance?.inputTextIntoFocusedField(text)
     }
 }

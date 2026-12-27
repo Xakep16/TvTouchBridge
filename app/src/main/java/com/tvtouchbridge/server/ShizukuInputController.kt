@@ -32,7 +32,7 @@ class ShizukuInputController(private val context: Context) {
             .daemon(false)
             .processNameSuffix("input_injector")
             .debuggable(false)
-            .version(Protocol.PROTOCOL_VERSION)
+            .version(Protocol.PROTOCOL_VERSION + 1)
     }
 
     private val connection = object : ServiceConnection {
@@ -177,6 +177,26 @@ class ShizukuInputController(private val context: Context) {
         false
     }
 
+    fun longPress(x: Float, y: Float, durationMs: Long = 700L): Boolean {
+        val svc = injector ?: return false
+        return try {
+            val downTime = SystemClock.uptimeMillis()
+            val downOk = svc.injectMotion(
+                MotionEvent.ACTION_DOWN, 1, intArrayOf(0),
+                floatArrayOf(x), floatArrayOf(y), downTime, downTime
+            )
+            if (!downOk) return false
+            Thread.sleep(durationMs.coerceIn(450L, 1500L))
+            val upOk = svc.injectMotion(
+                MotionEvent.ACTION_UP, 1, intArrayOf(0),
+                floatArrayOf(x), floatArrayOf(y), downTime, SystemClock.uptimeMillis()
+            )
+            upOk
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     fun swipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Int): Boolean = try {
         injector?.injectSwipe(x1, y1, x2, y2, durationMs) == true
     } catch (_: Throwable) {
@@ -191,6 +211,12 @@ class ShizukuInputController(private val context: Context) {
 
     fun sendText(text: String): Boolean = try {
         injector?.injectText(text) == true
+    } catch (_: Throwable) {
+        false
+    }
+
+    fun grantProjectMediaPermission(packageName: String = context.packageName): Boolean = try {
+        injector?.grantProjectMediaPermission(packageName) == true
     } catch (_: Throwable) {
         false
     }

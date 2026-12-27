@@ -2,10 +2,15 @@ package com.tvtouchbridge.client
 
 import android.annotation.SuppressLint
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.Gravity
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.View
+import android.view.ViewConfiguration
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
@@ -41,6 +46,7 @@ class RemoteControlActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var host: String = ""
     private var controlPort: Int = Protocol.DEFAULT_CONTROL_PORT
     private var videoPort: Int = Protocol.DEFAULT_VIDEO_PORT
+    private var audioPort: Int = Protocol.DEFAULT_AUDIO_PORT
     private var pinCode: String = ""
     @Volatile
     private var sessionToken: String? = null
@@ -55,11 +61,21 @@ class RemoteControlActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var videoSocket: Socket? = null
     @Volatile
     private var videoDecoder: H264VideoDecoder? = null
+    @Volatile
+    private var audioSocket: Socket? = null
+    private var audioPlayer: PcmAudioPlayer? = null
+    private var audioJob: Job? = null
+    @Volatile
+    private var audioEnabled: Boolean = false
 
     @Volatile
     private var tvWidth: Int = 1920
     @Volatile
     private var tvHeight: Int = 1080
+    @Volatile
+    private var videoWidth: Int = 0
+    @Volatile
+    private var videoHeight: Int = 0
     @Volatile
     private var activeBackend: String = "—"
     @Volatile
@@ -73,19 +89,33 @@ class RemoteControlActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var lastTouchMoveSentAt = 0L
 
     // Состояние тачпада
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private var padTouchSlopPx = 24f
     private var padDownX = 0f
     private var padDownY = 0f
     private var padLastX = 0f
     private var padLastY = 0f
     private var padDownTime = 0L
     private var padMoved = false
+    private var padLongPressFired = false
     private var padTwoFingerScroll = false
+    private var padLastScrollX = 0f
     private var padLastScrollY = 0f
+    private var padScrollAccX = 0f
+    private var padScrollAccY = 0f
+    private var lastScrollSentAt = 0L
+    private val padLongPressRunnable = Runnable {
+        if (!padMoved && !padTwoFingerScroll && !padLongPressFired) {
+            padLongPressFired = true
+            sendJson(Protocol.cursorMessage(longClick = true, cursorVisible = true))
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         binding = ActivityRemoteControlBinding.inflate(layoutInflater)
         setContentView(binding.root)
+        padTouchSlopPx = ViewConfiguration.get(this).scaledTouchSlop.toFloat().coerceAtLeast(16f)
         hideSystemBars()
 
         host = intent.getStringExtra(EXTRA_HOST).orEmpty()
@@ -99,15 +129,18 @@ class RemoteControlActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
 
         binding.surfaceView.holder.addCallback(this)
+        binding.videoContainer.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+            if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop) {
+                updateVideoSurfaceSize()
+            }
+        }
         updateModeUi()
         setupControls()
         setupTouchListeners()
+        updateVideoSurfaceSize()
 
-        if (pinCode.length == 4) {
-            connectControlChannel()
-        } else {
-            promptPinAndConnect("Введите 4-значный PIN-код с экрана телевизора")
-        }
+        // Всегда пробуем подключиться сразу: избранные телефоны проходят без PIN
+        connectControlChannel()
     }
 
     private fun hideSystemBars() {
@@ -119,8 +152,13 @@ class RemoteControlActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private fun setupControls() {
         binding.btnToggleToolbar.setOnClickListener {
-            val next = if (binding.toolbarPanel.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-            binding.toolbarPanel.visibility = next
+            setToolbarVisible(binding.toolbarPanel.visibility != View.VISIBLE)
+        }
+        binding.btnHideToolbar.setOnClickListener {
+            setToolbarVisible(false)
+        }
+        binding.btnShowToolbar.setOnClickListener {
+            setToolbarVisible(true)
         }
 
         binding.btnSwitchMode.setOnClickListener {
@@ -137,9 +175,24 @@ class RemoteControlActivity : AppCompatActivity(), SurfaceHolder.Callback {
         binding.btnRecents.setOnClickListener { sendJson(Protocol.keyMessage("RECENTS")) }
         binding.btnVolDown.setOnClickListener { sendJson(Protocol.keyMessage("VOLUME_DOWN")) }
         binding.btnVolUp.setOnClickListener { sendJson(Protocol.keyMessage("VOLUME_UP")) }
+        binding.btnToggleAudio.setOnClickListener {
+            audioEnabled = !audioEnabled
+            binding.btnToggleAudio.text = if (audioEnabled) "🔊 Звук" else "🔇 Звук"
+            if (audioEnabled) {
+                connectAudioChannel()
+            } else {
+                stopAudioChannel()
+            }
+        }
         binding.btnKeyboard.setOnClickListener { showTextInputDialog() }
         binding.btnBackend.setOnClickListener { showBackendDialog() }
         binding.btnDisconnect.setOnClickListener { finish() }
+    }
+
+    private fun setToolbarVisible(visible: Boolean) {
+        binding.toolbarPanel.visibility = if (visible) View.VISIBLE else View.GONE
+        binding.btnShowToolbar.visibility = if (visible) View.GONE else View.VISIBLE
+        binding.btnToggleToolbar.text = if (visible) "Скрыть" else "Панель"
     }
 
     private fun updateModeUi() {
@@ -204,39 +257,78 @@ class RemoteControlActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
 
         // Режим тачпада (относительный курсор + тап + долгое нажатие + прокрутка двумя пальцами)
-        binding.touchpadView.setOnTouchListener { _, event ->
+        binding.touchpadView.setOnTouchListener { padView, event ->
+            val minChunkPx = 38f * resources.displayMetrics.density
+            val minFlushPx = 12f * resources.displayMetrics.density
+
+            fun sendAccumulatedScroll(force: Boolean) {
+                val dist = hypot(padScrollAccX, padScrollAccY)
+                val now = System.currentTimeMillis()
+                val readyByChunk = dist >= minChunkPx && now - lastScrollSentAt >= 230L
+                val readyByFlush = force && dist >= minFlushPx
+                if (!readyByChunk && !readyByFlush) return
+
+                var sx = -padScrollAccX / padView.width.coerceAtLeast(1).toFloat()
+                var sy = -padScrollAccY / padView.height.coerceAtLeast(1).toFloat()
+                // Лёгкая привязка к доминирующей оси для ровной прокрутки списков/каруселей ТВ
+                if (abs(sx) > abs(sy) * 1.35f) {
+                    sy = 0f
+                } else if (abs(sy) > abs(sx) * 1.35f) {
+                    sx = 0f
+                }
+                padScrollAccX = 0f
+                padScrollAccY = 0f
+                lastScrollSentAt = now
+                if (abs(sx) > 0.001f || abs(sy) > 0.001f) {
+                    sendJson(Protocol.cursorMessage(scrollX = sx, scrollY = sy, cursorVisible = true))
+                }
+            }
+
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    uiHandler.removeCallbacks(padLongPressRunnable)
                     padDownX = event.x
                     padDownY = event.y
                     padLastX = event.x
                     padLastY = event.y
                     padDownTime = System.currentTimeMillis()
                     padMoved = false
+                    padLongPressFired = false
                     padTwoFingerScroll = false
+                    padScrollAccX = 0f
+                    padScrollAccY = 0f
+                    uiHandler.postDelayed(padLongPressRunnable, 450L)
                 }
                 MotionEvent.ACTION_POINTER_DOWN -> {
                     if (event.pointerCount >= 2) {
+                        uiHandler.removeCallbacks(padLongPressRunnable)
                         padTwoFingerScroll = true
                         padMoved = true
+                        padScrollAccX = 0f
+                        padScrollAccY = 0f
+                        padLastScrollX = (event.getX(0) + event.getX(1)) / 2f
                         padLastScrollY = (event.getY(0) + event.getY(1)) / 2f
                     }
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    if (padTwoFingerScroll && event.pointerCount >= 2) {
-                        val avgY = (event.getY(0) + event.getY(1)) / 2f
-                        val dy = (avgY - padLastScrollY) * 2.2f
-                        padLastScrollY = avgY
-                        if (abs(dy) > 2f) {
-                            sendJson(Protocol.cursorMessage(scrollY = -dy, cursorVisible = true))
+                    if (padTwoFingerScroll) {
+                        if (event.pointerCount >= 2) {
+                            val avgX = (event.getX(0) + event.getX(1)) / 2f
+                            val avgY = (event.getY(0) + event.getY(1)) / 2f
+                            padScrollAccX += avgX - padLastScrollX
+                            padScrollAccY += avgY - padLastScrollY
+                            padLastScrollX = avgX
+                            padLastScrollY = avgY
+                            sendAccumulatedScroll(force = false)
                         }
                     } else if (event.pointerCount == 1) {
                         val dx = (event.x - padLastX) * 1.9f
                         val dy = (event.y - padLastY) * 1.9f
                         padLastX = event.x
                         padLastY = event.y
-                        if (hypot(event.x - padDownX, event.y - padDownY) > 12f) {
+                        if (hypot(event.x - padDownX, event.y - padDownY) > padTouchSlopPx) {
                             padMoved = true
+                            uiHandler.removeCallbacks(padLongPressRunnable)
                         }
                         val now = System.currentTimeMillis()
                         if (now - lastTouchMoveSentAt >= 16L && (abs(dx) > 0.5f || abs(dy) > 0.5f)) {
@@ -245,22 +337,72 @@ class RemoteControlActivity : AppCompatActivity(), SurfaceHolder.Callback {
                         }
                     }
                 }
+                MotionEvent.ACTION_POINTER_UP -> {
+                    if (padTwoFingerScroll && event.pointerCount <= 2) {
+                        sendAccumulatedScroll(force = true)
+                    }
+                }
                 MotionEvent.ACTION_UP -> {
-                    val elapsed = System.currentTimeMillis() - padDownTime
-                    if (!padMoved && !padTwoFingerScroll) {
-                        if (elapsed >= 450L) {
-                            sendJson(Protocol.cursorMessage(longClick = true, cursorVisible = true))
-                        } else {
-                            sendJson(Protocol.cursorMessage(click = true, cursorVisible = true))
+                    uiHandler.removeCallbacks(padLongPressRunnable)
+                    if (padTwoFingerScroll) {
+                        sendAccumulatedScroll(force = true)
+                    } else {
+                        val elapsed = System.currentTimeMillis() - padDownTime
+                        if (!padLongPressFired && !padMoved) {
+                            if (elapsed >= 450L) {
+                                sendJson(Protocol.cursorMessage(longClick = true, cursorVisible = true))
+                            } else {
+                                sendJson(Protocol.cursorMessage(click = true, cursorVisible = true))
+                            }
                         }
                     }
                     padTwoFingerScroll = false
+                    padScrollAccX = 0f
+                    padScrollAccY = 0f
                 }
                 MotionEvent.ACTION_CANCEL -> {
+                    uiHandler.removeCallbacks(padLongPressRunnable)
                     padTwoFingerScroll = false
+                    padScrollAccX = 0f
+                    padScrollAccY = 0f
                 }
             }
             true
+        }
+    }
+
+    private fun getEffectiveVideoAspect(): Float {
+        val w = if (videoWidth > 0 && videoHeight > 0) videoWidth else tvWidth
+        val h = if (videoWidth > 0 && videoHeight > 0) videoHeight else tvHeight
+        return w.coerceAtLeast(1).toFloat() / h.coerceAtLeast(1).toFloat()
+    }
+
+    private fun updateVideoSurfaceSize() {
+        val containerW = binding.videoContainer.width
+        val containerH = binding.videoContainer.height
+        if (containerW <= 0 || containerH <= 0) return
+
+        val videoAspect = getEffectiveVideoAspect()
+        val containerAspect = containerW.toFloat() / containerH.toFloat()
+
+        val targetW: Int
+        val targetH: Int
+        if (containerAspect > videoAspect) {
+            // Pillarbox (чёрные полосы слева и справа)
+            targetH = containerH
+            targetW = (containerH * videoAspect).toInt().coerceAtLeast(1)
+        } else {
+            // Letterbox (чёрные полосы сверху и снизу)
+            targetW = containerW
+            targetH = (containerW / videoAspect).toInt().coerceAtLeast(1)
+        }
+
+        val lp = binding.surfaceView.layoutParams as? FrameLayout.LayoutParams
+        if (lp != null && (lp.width != targetW || lp.height != targetH || lp.gravity != Gravity.CENTER)) {
+            lp.width = targetW
+            lp.height = targetH
+            lp.gravity = Gravity.CENTER
+            binding.surfaceView.layoutParams = lp
         }
     }
 
@@ -270,11 +412,10 @@ class RemoteControlActivity : AppCompatActivity(), SurfaceHolder.Callback {
         x: Float,
         y: Float
     ): Pair<Float, Float> {
-        if (viewW <= 0f || viewH <= 0f || tvWidth <= 0 || tvHeight <= 0) {
-            return (x / viewW.coerceAtLeast(1f)).coerceIn(0f, 1f) to
-                (y / viewH.coerceAtLeast(1f)).coerceIn(0f, 1f)
+        if (viewW <= 0f || viewH <= 0f) {
+            return 0f to 0f
         }
-        val tvAspect = tvWidth.toFloat() / tvHeight.toFloat()
+        val tvAspect = getEffectiveVideoAspect()
         val viewAspect = viewW / viewH
         val drawW: Float
         val drawH: Float
@@ -314,6 +455,7 @@ class RemoteControlActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     out,
                     JSONObject()
                         .put("type", Protocol.MSG_HELLO)
+                        .put("deviceId", com.tvtouchbridge.TvTouchApp.getOrCreateClientDeviceId(this@RemoteControlActivity))
                         .put("deviceName", NetworkUtils.getDeviceDisplayName())
                         .put("pin", pinCode)
                 )
@@ -343,12 +485,14 @@ class RemoteControlActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 tvWidth = msg.optInt("screenWidth", 1920).coerceAtLeast(1)
                 tvHeight = msg.optInt("screenHeight", 1080).coerceAtLeast(1)
                 videoPort = msg.optInt("videoPort", Protocol.DEFAULT_VIDEO_PORT)
+                audioPort = msg.optInt("audioPort", Protocol.DEFAULT_AUDIO_PORT)
                 tvStreaming = msg.optBoolean("streaming", false)
                 activeBackend = msg.optString("activeBackend", "NONE")
                 currentInjectionMode = Protocol.InjectionMode.fromId(msg.optString("injectionMode"))
                 runOnUiThread {
                     updateStatusBadge(null)
                     updateModeUi()
+                    updateVideoSurfaceSize()
                 }
             }
             Protocol.MSG_AUTH_OK -> {
@@ -359,6 +503,9 @@ class RemoteControlActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 }
                 startPingLoop()
                 connectVideoChannel()
+                if (audioEnabled) {
+                    connectAudioChannel()
+                }
             }
             Protocol.MSG_AUTH_FAILED -> {
                 val reason = msg.optString("reason", "Неверный PIN-код")
@@ -382,6 +529,7 @@ class RemoteControlActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 runOnUiThread {
                     updateStatusBadge(null)
                     updateModeUi()
+                    updateVideoSurfaceSize()
                 }
             }
             Protocol.MSG_PONG -> {
@@ -443,8 +591,13 @@ class RemoteControlActivity : AppCompatActivity(), SurfaceHolder.Callback {
                             @Suppress("UNUSED_VARIABLE")
                             val fps = input.readInt()
                             tvStreaming = true
+                            videoWidth = w
+                            videoHeight = h
                             videoDecoder?.configure(w, h)
-                            runOnUiThread { updateModeUi() }
+                            runOnUiThread {
+                                updateModeUi()
+                                updateVideoSurfaceSize()
+                            }
                         }
                         Protocol.VIDEO_FRAME_DATA -> {
                             val flags = input.readByte().toInt() and 0xFF
@@ -537,8 +690,66 @@ class RemoteControlActivity : AppCompatActivity(), SurfaceHolder.Callback {
         videoDecoder = null
     }
 
+    private fun connectAudioChannel() {
+        val token = sessionToken ?: return
+        stopAudioChannel()
+        val player = PcmAudioPlayer()
+        audioPlayer = player
+        audioJob = scope.launch {
+            try {
+                val socket = Socket()
+                socket.connect(InetSocketAddress(host, audioPort), 5000)
+                socket.tcpNoDelay = true
+                socket.receiveBufferSize = 64 * 1024
+                audioSocket = socket
+
+                val out = DataOutputStream(BufferedOutputStream(socket.getOutputStream()))
+                val tokenBytes = token.toByteArray(Charsets.UTF_8)
+                out.writeInt(tokenBytes.size)
+                out.write(tokenBytes)
+                out.flush()
+
+                val input = DataInputStream(BufferedInputStream(socket.getInputStream(), 32 * 1024))
+                while (isActive && !socket.isClosed && audioEnabled) {
+                    val frameType = input.readByte()
+                    when (frameType) {
+                        Protocol.AUDIO_FRAME_META -> {
+                            val sr = input.readInt()
+                            val ch = input.readInt()
+                            player.configure(sr, ch)
+                        }
+                        Protocol.AUDIO_FRAME_DATA -> {
+                            val size = input.readInt()
+                            if (size in 1..(256 * 1024)) {
+                                val data = ByteArray(size)
+                                input.readFully(data)
+                                player.write(data, size)
+                            }
+                        }
+                        else -> break
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun stopAudioChannel() {
+        audioJob?.cancel()
+        audioJob = null
+        try {
+            audioSocket?.close()
+        } catch (_: Throwable) {
+        }
+        audioSocket = null
+        audioPlayer?.release()
+        audioPlayer = null
+    }
+
     override fun onDestroy() {
+        uiHandler.removeCallbacks(padLongPressRunnable)
         pingJob?.cancel()
+        stopAudioChannel()
         try {
             controlSocket?.close()
             videoSocket?.close()

@@ -14,6 +14,7 @@ import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -31,17 +32,29 @@ class TouchAccessibilityService : AccessibilityService() {
     private var cursorY = 0f
     private var cursorVisible = false
 
-    // Состояние для реального перетаскивания и мультитач-жестов
+    // Состояние для тапа, долгого нажатия, перетаскивания и мультитач-жестов
     private val activePointerPaths = mutableMapOf<Int, MutableList<PointF>>()
     private var gestureStartTime = 0L
-    private var activeStroke: GestureDescription.StrokeDescription? = null
-    private var lastStrokePoint: PointF? = null
-    private var lastStrokeTime = 0L
+    private var downPoint: PointF? = null
+    private var gestureMoved = false
+    private var longPressFired = false
+    private var touchSlopPx = 24f
+    private var longPressTimeoutMs = DEFAULT_LONG_PRESS_TRIGGER_MS
+    private val longPressRunnable = Runnable {
+        val pt = downPoint ?: return@Runnable
+        if (!gestureMoved && !longPressFired && activePointerPaths.size == 1) {
+            longPressFired = true
+            performTap(pt.x, pt.y, LONG_PRESS_HOLD_MS)
+        }
+    }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+        val viewConfig = ViewConfiguration.get(this)
+        touchSlopPx = viewConfig.scaledTouchSlop.toFloat().coerceAtLeast(16f)
+        longPressTimeoutMs = ViewConfiguration.getLongPressTimeout().toLong().coerceIn(400L, 600L)
         val metrics = resources.displayMetrics
         cursorX = metrics.widthPixels / 2f
         cursorY = metrics.heightPixels / 2f
@@ -53,6 +66,7 @@ class TouchAccessibilityService : AccessibilityService() {
     override fun onInterrupt() = Unit
 
     override fun onDestroy() {
+        mainHandler.removeCallbacks(longPressRunnable)
         removeCursorOverlay()
         if (instance === this) {
             instance = null
@@ -85,23 +99,22 @@ class TouchAccessibilityService : AccessibilityService() {
         mainHandler.post {
             when (action) {
                 Protocol.ACTION_DOWN -> {
+                    mainHandler.removeCallbacks(longPressRunnable)
                     activePointerPaths.clear()
-                    activeStroke = null
                     gestureStartTime = System.currentTimeMillis()
+                    gestureMoved = false
+                    longPressFired = false
                     val p = pointers[0]
                     val pt = PointF((p.x * maxW).coerceIn(0f, maxW), (p.y * maxH).coerceIn(0f, maxH))
+                    downPoint = pt
                     activePointerPaths[p.id] = mutableListOf(pt)
-                    lastStrokePoint = pt
-                    lastStrokeTime = gestureStartTime
-                    // Для одиночного касания начинаем continuing stroke (Android 8+)
-                    val path = Path().apply { moveTo(pt.x, pt.y) }
-                    activeStroke = GestureDescription.StrokeDescription(path, 0, 16, true)
-                    dispatchSafe(activeStroke)
+                    mainHandler.postDelayed(longPressRunnable, longPressTimeoutMs)
                 }
 
                 Protocol.ACTION_POINTER_DOWN -> {
                     // Переключаемся на режим накопления мультитач-жеста (dispatch при UP)
-                    activeStroke = null
+                    mainHandler.removeCallbacks(longPressRunnable)
+                    gestureMoved = true
                     for (p in pointers) {
                         val pt = PointF((p.x * maxW).coerceIn(0f, maxW), (p.y * maxH).coerceIn(0f, maxH))
                         activePointerPaths.getOrPut(p.id) { mutableListOf() }.add(pt)
@@ -113,59 +126,51 @@ class TouchAccessibilityService : AccessibilityService() {
                         val pt = PointF((p.x * maxW).coerceIn(0f, maxW), (p.y * maxH).coerceIn(0f, maxH))
                         activePointerPaths.getOrPut(p.id) { mutableListOf() }.add(pt)
                     }
-                    // В режиме одного пальца отправляем продолжение линии в реальном времени
-                    if (pointers.size == 1 && activePointerPaths.size == 1) {
+                    if (!gestureMoved && pointers.size == 1 && activePointerPaths.size == 1) {
+                        val start = downPoint
                         val p = pointers[0]
-                        val nextPt = PointF((p.x * maxW).coerceIn(0f, maxW), (p.y * maxH).coerceIn(0f, maxH))
-                        val prev = lastStrokePoint
-                        val stroke = activeStroke
-                        val now = System.currentTimeMillis()
-                        if (stroke != null && prev != null && (now - lastStrokeTime >= 24 || hypot(nextPt.x - prev.x, nextPt.y - prev.y) >= 12f)) {
-                            val segment = Path().apply {
-                                moveTo(prev.x, prev.y)
-                                lineTo(nextPt.x, nextPt.y)
-                            }
-                            val dur = (now - lastStrokeTime).coerceIn(16L, 60L)
-                            try {
-                                val nextStroke = stroke.continueStroke(segment, 0, dur, true)
-                                activeStroke = nextStroke
-                                lastStrokePoint = nextPt
-                                lastStrokeTime = now
-                                dispatchSafe(nextStroke)
-                            } catch (_: Throwable) {
-                                activeStroke = null
-                            }
+                        val curPt = PointF((p.x * maxW).coerceIn(0f, maxW), (p.y * maxH).coerceIn(0f, maxH))
+                        if (start != null && hypot(curPt.x - start.x, curPt.y - start.y) > touchSlopPx) {
+                            gestureMoved = true
+                            mainHandler.removeCallbacks(longPressRunnable)
                         }
                     }
                 }
 
-                Protocol.ACTION_UP, Protocol.ACTION_CANCEL -> {
-                    val stroke = activeStroke
-                    val prev = lastStrokePoint
-                    if (stroke != null && prev != null && activePointerPaths.size == 1) {
-                        val p = pointers[0]
-                        val endPt = PointF((p.x * maxW).coerceIn(0f, maxW), (p.y * maxH).coerceIn(0f, maxH))
-                        val segment = Path().apply {
-                            moveTo(prev.x, prev.y)
-                            lineTo(endPt.x, endPt.y)
+                Protocol.ACTION_UP -> {
+                    mainHandler.removeCallbacks(longPressRunnable)
+                    val start = downPoint
+                    val elapsed = System.currentTimeMillis() - gestureStartTime
+                    when {
+                        longPressFired && !gestureMoved && activePointerPaths.size == 1 -> {
+                            // Долгое нажатие уже отправлено таймером во время удержания
                         }
-                        try {
-                            val endStroke = stroke.continueStroke(segment, 0, 16, false)
-                            dispatchSafe(endStroke)
-                        } catch (_: Throwable) {
+                        !gestureMoved && activePointerPaths.size == 1 && start != null -> {
+                            val dur = if (elapsed >= longPressTimeoutMs) LONG_PRESS_HOLD_MS else SHORT_TAP_MS
+                            performTap(start.x, start.y, dur)
+                        }
+                        else -> {
+                            // Свайп, перетаскивание или мультитач (pinch-to-zoom)
                             dispatchMultiTouchPaths()
                         }
-                    } else {
-                        // Мультитач (например pinch-to-zoom) или fallback
-                        dispatchMultiTouchPaths()
                     }
-                    activeStroke = null
-                    lastStrokePoint = null
-                    activePointerPaths.clear()
+                    resetGestureState()
+                }
+
+                Protocol.ACTION_CANCEL -> {
+                    mainHandler.removeCallbacks(longPressRunnable)
+                    resetGestureState()
                 }
             }
         }
         return true
+    }
+
+    private fun resetGestureState() {
+        downPoint = null
+        gestureMoved = false
+        longPressFired = false
+        activePointerPaths.clear()
     }
 
     private fun dispatchMultiTouchPaths() {
@@ -199,19 +204,12 @@ class TouchAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun dispatchSafe(stroke: GestureDescription.StrokeDescription?) {
-        if (stroke == null) return
-        try {
-            val gesture = GestureDescription.Builder().addStroke(stroke).build()
-            dispatchGesture(gesture, null, null)
-        } catch (_: Throwable) {
-        }
-    }
-
-    fun performTap(x: Float, y: Float, durationMs: Long = 35L): Boolean {
+    fun performTap(x: Float, y: Float, durationMs: Long = SHORT_TAP_MS): Boolean {
         val (w, h) = getScreenSize()
-        val px = x.coerceIn(1f, (w - 1).coerceAtLeast(1).toFloat())
-        val py = y.coerceIn(1f, (h - 1).coerceAtLeast(1).toFloat())
+        val maxW = (w - 2).coerceAtLeast(1).toFloat()
+        val maxH = (h - 2).coerceAtLeast(1).toFloat()
+        val px = x.coerceIn(1f, maxW)
+        val py = y.coerceIn(1f, maxH)
         val path = Path().apply {
             moveTo(px, py)
             lineTo(px + 0.5f, py + 0.5f)
@@ -244,13 +242,30 @@ class TouchAccessibilityService : AccessibilityService() {
         }
     }
 
+    @Volatile
+    private var cursorUpdateScheduled = false
+    private val cursorUpdateRunnable = Runnable {
+        cursorUpdateScheduled = false
+        updateCursorPosition()
+    }
+
     fun moveCursor(dx: Float, dy: Float, visible: Boolean): PointF {
         val (w, h) = getScreenSize()
         cursorX = (cursorX + dx).coerceIn(0f, (w - 1).coerceAtLeast(1).toFloat())
         cursorY = (cursorY + dy).coerceIn(0f, (h - 1).coerceAtLeast(1).toFloat())
-        setCursorVisible(visible)
-        mainHandler.post { updateCursorPosition() }
+        setCursorPosition(cursorX, cursorY, visible)
         return PointF(cursorX, cursorY)
+    }
+
+    fun setCursorPosition(x: Float, y: Float, visible: Boolean) {
+        cursorX = x
+        cursorY = y
+        setCursorVisible(visible)
+        if (!visible) return
+        if (!cursorUpdateScheduled) {
+            cursorUpdateScheduled = true
+            mainHandler.postDelayed(cursorUpdateRunnable, 33L)
+        }
     }
 
     fun getCursorPosition(): PointF = PointF(cursorX, cursorY)
@@ -264,6 +279,8 @@ class TouchAccessibilityService : AccessibilityService() {
                 cursorView?.visibility = View.VISIBLE
                 updateCursorPosition()
             } else {
+                mainHandler.removeCallbacks(cursorUpdateRunnable)
+                cursorUpdateScheduled = false
                 cursorView?.visibility = View.GONE
             }
         }
@@ -357,6 +374,10 @@ class TouchAccessibilityService : AccessibilityService() {
     }
 
     companion object {
+        private const val DEFAULT_LONG_PRESS_TRIGGER_MS = 450L
+        private const val SHORT_TAP_MS = 40L
+        private const val LONG_PRESS_HOLD_MS = 700L
+
         @Volatile
         var instance: TouchAccessibilityService? = null
             private set

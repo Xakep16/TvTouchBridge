@@ -23,8 +23,21 @@ class TvTouchApp : Application() {
         const val KEY_START_IN_TOUCHPAD = "start_in_touchpad"
         const val KEY_SERVER_PIN = "server_pin"
         const val KEY_LAST_PIN = "last_pin"
+        const val KEY_AUTO_START_SERVER = "auto_start_server"
+        const val KEY_AUTO_START_STREAM = "auto_start_stream"
+        const val KEY_CLIENT_DEVICE_ID = "client_device_id"
+        const val KEY_TRUSTED_DEVICES = "trusted_devices_json"
 
         fun prefs(context: Context = instance) =
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+        fun getOrCreateClientDeviceId(context: Context): String {
+            val p = prefs(context)
+            val existing = p.getString(KEY_CLIENT_DEVICE_ID, null)
+            if (!existing.isNullOrBlank()) return existing
+            val created = java.util.UUID.randomUUID().toString()
+            p.edit().putString(KEY_CLIENT_DEVICE_ID, created).apply()
+            return created
+        }
     }
 }

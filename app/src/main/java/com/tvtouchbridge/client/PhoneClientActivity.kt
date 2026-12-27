@@ -7,8 +7,11 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import com.tvtouchbridge.MainActivity
 import com.tvtouchbridge.TvTouchApp
 import com.tvtouchbridge.databinding.ActivityPhoneClientBinding
 import com.tvtouchbridge.databinding.ItemDiscoveredTvBinding
@@ -29,6 +32,18 @@ class PhoneClientActivity : AppCompatActivity() {
         binding = ActivityPhoneClientBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
+        val baseL = binding.root.paddingLeft
+        val baseT = binding.root.paddingTop
+        val baseR = binding.root.paddingRight
+        val baseB = binding.root.paddingBottom
+        ViewCompat.setOnApplyWindowInsetsListener(binding.root) { v, insets ->
+            val bars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            v.setPadding(baseL + bars.left, baseT + bars.top, baseR + bars.right, baseB + bars.bottom)
+            insets
+        }
+
         val prefs = TvTouchApp.prefs(this)
         binding.etIp.setText(prefs.getString(TvTouchApp.KEY_LAST_IP, ""))
         binding.etPort.setText(
@@ -43,6 +58,16 @@ class PhoneClientActivity : AppCompatActivity() {
         nsdHelper = NsdHelper(this)
 
         binding.btnRefresh.setOnClickListener { startDiscovery() }
+        binding.btnChangeRole.setOnClickListener {
+            TvTouchApp.prefs(this).edit().remove(TvTouchApp.KEY_ROLE).apply()
+            startActivity(
+                Intent(this, MainActivity::class.java).apply {
+                    putExtra(MainActivity.EXTRA_FORCE_ROLE_PICKER, true)
+                    flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NEW_TASK
+                }
+            )
+            finish()
+        }
         binding.btnConnect.setOnClickListener {
             val host = binding.etIp.text?.toString()?.trim().orEmpty()
             val port = binding.etPort.text?.toString()?.trim()?.toIntOrNull() ?: Protocol.DEFAULT_CONTROL_PORT

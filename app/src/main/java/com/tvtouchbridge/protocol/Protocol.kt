@@ -11,6 +11,7 @@ object Protocol {
     // Порты выбраны вне зарезервированных диапазонов
     const val DEFAULT_CONTROL_PORT = 45201
     const val DEFAULT_VIDEO_PORT = 45202
+    const val DEFAULT_AUDIO_PORT = 45203
     const val SERVICE_TYPE = "_tvtouchbridge._tcp."
     const val SERVICE_NAME_PREFIX = "TVTouch-"
 
@@ -32,6 +33,10 @@ object Protocol {
     // Типы бинарных пакетов видеоканала
     const val VIDEO_FRAME_DATA: Byte = 0x01
     const val VIDEO_FRAME_META: Byte = 0x02
+
+    // Типы бинарных пакетов аудиоканала
+    const val AUDIO_FRAME_META: Byte = 0x03
+    const val AUDIO_FRAME_DATA: Byte = 0x04
 
     // Флаги видеокадра
     const val FLAG_CODEC_CONFIG: Int = 1 shl 0
@@ -144,6 +149,7 @@ object Protocol {
         dy: Float = 0f,
         click: Boolean = false,
         longClick: Boolean = false,
+        scrollX: Float = 0f,
         scrollY: Float = 0f,
         cursorVisible: Boolean = true
     ): JSONObject = JSONObject()
@@ -152,6 +158,7 @@ object Protocol {
         .put("dy", dy.toDouble())
         .put("click", click)
         .put("longClick", longClick)
+        .put("scrollX", scrollX.toDouble())
         .put("scrollY", scrollY.toDouble())
         .put("visible", cursorVisible)
 
